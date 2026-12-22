@@ -21,6 +21,7 @@ import re
 import sys
 import time
 from collections import Counter
+from datetime import date
 from typing import Literal, Optional
 
 import httpx
@@ -501,6 +502,8 @@ def _resolve_document(doc: dict, query: str | None = None) -> dict:
         "id": doc["id"],
         "title": doc.get("title", ""),
         "created": doc.get("created"),
+        # Upload time -- `created` is the document's own date.
+        "added": doc.get("added"),
         "correspondent": (_correspondent_cache or {}).get(corr_id) if corr_id else None,
         "document_type": (_document_type_cache or {}).get(dtype_id) if dtype_id else None,
         "tags": resolved_tags if resolved_tags else None,
@@ -533,6 +536,66 @@ def _resolve_list_document(doc: dict) -> dict:
     }
 
 
+_ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _day(name: str, value: str | None) -> tuple[str | None, str | None]:
+    """``(value, None)`` for a valid YYYY-MM-DD or None, ``(None, error)`` otherwise."""
+    if value is None or value == "":
+        return None, None
+    try:
+        if not isinstance(value, str) or not _ISO_DAY.match(value):
+            raise ValueError
+        date.fromisoformat(value)
+    except ValueError:
+        return None, f"{name} must be a date YYYY-MM-DD, got '{value}'"
+    return value, None
+
+
+def _date_window(
+    date_from: str | None,
+    date_to: str | None,
+    added_after: str | None,
+    added_before: str | None,
+    created_after: str | None,
+    created_before: str | None,
+) -> tuple[dict, str | None]:
+    """The date filters of a search as ``{name: YYYY-MM-DD}`` plus an error.
+
+    ``date_from``/``date_to`` filter on the DOCUMENT date -- Paperless calls it
+    ``created``, Renfield sets it to the date printed on the document. The
+    old names ``created_after``/``created_before`` mean the same and stay as
+    aliases; both given with different values is an error, not a guess.
+    ``added_after``/``added_before`` filter on the upload day. All bounds are
+    inclusive; each may be given alone.
+    """
+    window: dict = {}
+    for name, new, old_name, old in (
+        ("date_from", date_from, "created_after", created_after),
+        ("date_to", date_to, "created_before", created_before),
+    ):
+        new_v, err = _day(name, new)
+        if err:
+            return {}, err
+        old_v, err = _day(old_name, old)
+        if err:
+            return {}, err
+        if new_v and old_v and new_v != old_v:
+            return {}, f"{name} and its old name {old_name} disagree ('{new_v}' vs '{old_v}')"
+        if new_v or old_v:
+            window[name] = new_v or old_v
+    for name, value in (("added_after", added_after), ("added_before", added_before)):
+        v, err = _day(name, value)
+        if err:
+            return {}, err
+        if v:
+            window[name] = v
+    for low, high in (("date_from", "date_to"), ("added_after", "added_before")):
+        if low in window and high in window and window[low] > window[high]:
+            return {}, f"{low} ({window[low]}) is after {high} ({window[high]})"
+    return window, None
+
+
 # --- MCP Server ---
 mcp = FastMCP("renfield-paperless")
 
@@ -545,6 +608,10 @@ async def search_documents(
     tags: list[str] | None = None,
     storage_path: str | None = None,
     ordering: str = "-created",
+    date_from: str | None = None,
+    date_to: str | None = None,
+    added_after: str | None = None,
+    added_before: str | None = None,
     created_after: str | None = None,
     created_before: str | None = None,
     max_results: int = 100,
@@ -564,14 +631,24 @@ async def search_documents(
         tags: Filter by tag names (OR logic — matches any of the given tags)
         storage_path: Filter by storage path name
         ordering: Sort order (default: "-created" for newest first)
-        created_after: Only documents created on or after this date (YYYY-MM-DD)
-        created_before: Only documents created on or before this date (YYYY-MM-DD)
+        date_from: Only documents whose DOCUMENT date (the date printed on it) is on or after this day (YYYY-MM-DD). Use this for a period the user names ("2025", "last year").
+        date_to: Only documents whose DOCUMENT date is on or before this day (YYYY-MM-DD)
+        added_after: Only documents UPLOADED to Paperless on or after this day (YYYY-MM-DD). Only when the user asks about uploading/adding.
+        added_before: Only documents UPLOADED on or before this day (YYYY-MM-DD)
+        created_after: Deprecated alias of date_from
+        created_before: Deprecated alias of date_to
         max_results: Maximum results to return (default: 100, max: 500)
     """
     if not PAPERLESS_API_URL:
         return {"error": "PAPERLESS_API_URL not configured"}
     if not PAPERLESS_API_TOKEN:
         return {"error": "PAPERLESS_API_TOKEN not configured"}
+
+    window, window_error = _date_window(
+        date_from, date_to, added_after, added_before, created_after, created_before,
+    )
+    if window_error:
+        return {"error": window_error}
 
     max_results = max(1, min(max_results, _MAX_RESULTS_CAP))
 
@@ -580,15 +657,19 @@ async def search_documents(
 
         params: dict = {
             "ordering": ordering,
-            "fields": "id,title,created,correspondent,document_type,tags,content,page_count",
+            "fields": "id,title,created,added,correspondent,document_type,tags,content,page_count",
         }
 
         if query:
             params["query"] = query
-        if created_after:
-            params["created__date__gte"] = created_after
-        if created_before:
-            params["created__date__lte"] = created_before
+        for name, api_key in (
+            ("date_from", "created__date__gte"),
+            ("date_to", "created__date__lte"),
+            ("added_after", "added__date__gte"),
+            ("added_before", "added__date__lte"),
+        ):
+            if name in window:
+                params[api_key] = window[name]
 
         # Resolve structured filters to IDs
         filters_applied: dict = {}
@@ -623,10 +704,7 @@ async def search_documents(
             params["storage_path__id"] = sp_id
             filters_applied["storage_path"] = storage_path
 
-        if created_after:
-            filters_applied["created_after"] = created_after
-        if created_before:
-            filters_applied["created_before"] = created_before
+        filters_applied.update(window)
 
         raw_results, total_count = await _fetch_documents(client, params, max_results)
         await _ensure_ids_known(client, raw_results)

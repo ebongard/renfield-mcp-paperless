@@ -55,30 +55,32 @@ python -m renfield_mcp_paperless
 
 ## Tool: `search_documents`
 
-| Parameter   | Type | Default | Description                    |
-|-------------|------|---------|--------------------------------|
-| `query`     | str  | —       | Full-text search query         |
-| `page`      | int  | 1       | Page number                    |
-| `page_size` | int  | 25      | Results per page (max 100)     |
+| Parameter        | Type      | Default    | Description                                                        |
+|------------------|-----------|------------|--------------------------------------------------------------------|
+| `query`          | str       | —          | Full-text search (Paperless requires every word)                   |
+| `document_type`  | str       | —          | Document type name                                                 |
+| `correspondent`  | str       | —          | Correspondent name                                                 |
+| `tags`           | list[str] | —          | Tag names (any of them)                                            |
+| `storage_path`   | str       | —          | Storage path name                                                  |
+| `ordering`       | str       | `-created` | Sort order                                                         |
+| `date_from`      | str       | —          | DOCUMENT date on or after (YYYY-MM-DD) — Paperless `created`       |
+| `date_to`        | str       | —          | DOCUMENT date on or before (YYYY-MM-DD)                            |
+| `added_after`    | str       | —          | UPLOAD day on or after (YYYY-MM-DD) — Paperless `added`            |
+| `added_before`   | str       | —          | UPLOAD day on or before (YYYY-MM-DD)                               |
+| `created_after`  | str       | —          | Deprecated alias of `date_from`                                    |
+| `created_before` | str       | —          | Deprecated alias of `date_to`                                      |
+| `max_results`    | int       | 100        | At most this many results (cap 500)                                |
 
-**Response:**
+A period the user names ("invoices from 2025") is the document date:
+`date_from`/`date_to`. `added_*` is for questions about when a document was
+uploaded. Bounds are inclusive and may be given alone. An invalid day, a
+reversed window or an alias that contradicts its new name is an error; the
+search is not run.
 
-```json
-{
-  "count": 53,
-  "page": 1,
-  "page_size": 25,
-  "results": [
-    {
-      "id": 1,
-      "title": "COMPANY 1 Rechnung 2030-01",
-      "correspondent": "COMPANNY 1",
-      "document_type": "Rechnung",
-      "storage_path": "rechnungen/company1"
-    }
-  ]
-}
-```
+**Response:** a `summary` (total, top correspondents/types, the filters
+applied) and `results`, each with `id`, `title`, `created` (document date),
+`added` (upload time), `correspondent`, `document_type`, `tags`,
+`page_count`, `snippet`, `storage_path`.
 
 ## Tool: `modify_document_tags`
 

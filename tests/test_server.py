@@ -4387,6 +4387,73 @@ def _install_index(monkeypatch, fake):
     monkeypatch.setattr(paperless.httpx, "AsyncClient", lambda *a, **k: _NullClient())
 
 
+class _FakePaperless:
+    """Answers the probe like a real Paperless. 2.x: ``id:<n>`` hits that document and
+    ``*`` must not be sent (times out). 3.x: ``*`` matches the whole index, anything
+    else — also ``id:<n>`` — is a text search; hits are intersected with ``id__in``."""
+
+    def __init__(self, version, indexed, text_hits=(), status=200):
+        self.version, self.indexed = version, set(indexed)
+        self.text_hits, self.status = list(text_hits), status
+        self.queries = []
+
+    def __call__(self, request):
+        params = request.url.params
+        query = params["query"]
+        self.queries.append(query)
+        headers = {"X-Version": self.version} if self.version else {}
+        if self.status != 200:
+            return httpx.Response(self.status, headers=headers, json={"query": ["rejected"]})
+        if query == "*":
+            hits = sorted(self.indexed)
+        elif self.version and self.version.startswith("3"):
+            hits = self.text_hits
+        else:
+            hits = [i for i in self.indexed if query == f"id:{i}"]
+        if "id__in" in params:
+            wanted = {int(i) for i in params["id__in"].split(",")}
+            hits = [i for i in hits if i in wanted]
+        size = int(params["page_size"])
+        return httpx.Response(
+            200, headers=headers,
+            json={"count": len(hits), "results": [{"id": i} for i in hits[:size]]},
+        )
+
+
+class TestIndexContains:
+    """The real probe request — the tool tests below replace ``_index_contains``."""
+
+    @staticmethod
+    async def _probe(server, doc_id):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+            return await paperless._index_contains(client, doc_id)
+
+    async def test_v3_indexed_document_is_found(self):
+        """Regression: ``id:<n>`` ran as a text search whose first hits were other
+        documents, so a complete index was reported as degraded."""
+        server = _FakePaperless("3.4.2", range(1, 101), text_hits=[7, 8, 9, 10, 11])
+        assert await self._probe(server, 99) is True
+
+    async def test_v3_text_hit_does_not_hide_a_missing_document(self):
+        server = _FakePaperless("3.4.2", range(1, 99), text_hits=[99])
+        assert await self._probe(server, 99) is False
+
+    async def test_v3_empty_index_is_missing(self):
+        assert await self._probe(_FakePaperless("3.4.2", []), 1) is False
+
+    @pytest.mark.parametrize("version", ["2.19.2", None, "unknown"])
+    async def test_v2_or_unknown_version_keeps_the_id_query(self, version):
+        """``*`` exceeds the request timeout on a 2.x index."""
+        server = _FakePaperless(version, [1, 2])
+        assert await self._probe(server, 2) is True
+        assert await self._probe(server, 3) is False
+        assert "*" not in server.queries
+
+    @pytest.mark.parametrize("version", ["2.19.2", "3.4.2"])
+    async def test_rejected_query_proves_nothing(self, version):
+        assert await self._probe(_FakePaperless(version, [1], status=400), 1) is None
+
+
 class TestIndexVerdict:
     def test_empty(self):
         assert paperless._index_verdict(0, 0) == "empty"
@@ -4792,6 +4859,7 @@ class TestActiveUpdateWorkflows:
 def _idx_resp(status=200, payload=None):
     r = MagicMock()
     r.status_code = status
+    r.headers = {}
     r.json.return_value = payload or {}
     r.raise_for_status = MagicMock()
     return r

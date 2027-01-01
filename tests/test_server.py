@@ -5366,3 +5366,96 @@ class TestUpdateDocumentTagsDocumentReplace:
         doc = paperless.update_document.__doc__ if callable(paperless.update_document) else ""
         doc = doc or getattr(paperless.update_document, "description", "") or ""
         assert "REPLACES" in doc and "modify_document_tags" in doc
+
+
+# --- Document date vs upload date (date_from/date_to, added_after/added_before) ---
+
+
+async def _search_params(**kwargs) -> tuple[dict, dict]:
+    """Run search_documents with a mocked client: (result, params of the documents GET)."""
+    mock_instance = _make_mock_client({"count": 0, "next": None, "results": []})
+    with patch("httpx.AsyncClient") as MockClient:
+        MockClient.return_value = mock_instance
+        result = await paperless.search_documents("Rechnung", **kwargs)
+    doc_params = {}
+    for call in mock_instance.get.call_args_list:
+        if "/api/documents/" in str(call.args[0] if call.args else call.kwargs.get("url")):
+            doc_params = call.kwargs.get("params", {})
+    return result, doc_params
+
+
+class TestDocumentDateWindow:
+    async def test_date_from_to_filter_the_document_date(self):
+        result, params = await _search_params(date_from="2025-01-01", date_to="2025-12-31")
+        assert params["created__date__gte"] == "2025-01-01"
+        assert params["created__date__lte"] == "2025-12-31"
+        assert "added__date__gte" not in params and "added__date__lte" not in params
+        assert result["summary"]["filters"] == {"date_from": "2025-01-01", "date_to": "2025-12-31"}
+
+    async def test_added_filters_the_upload_date(self):
+        _, params = await _search_params(added_after="2026-12-01", added_before="2026-12-22")
+        assert params["added__date__gte"] == "2026-12-01"
+        assert params["added__date__lte"] == "2026-12-22"
+        assert "created__date__gte" not in params and "created__date__lte" not in params
+
+    async def test_one_sided_bound(self):
+        _, params = await _search_params(date_to="2024-06-30")
+        assert params["created__date__lte"] == "2024-06-30"
+        assert "created__date__gte" not in params
+
+    async def test_old_names_still_work(self):
+        result, params = await _search_params(created_after="2022-01-01", created_before="2022-12-31")
+        assert params["created__date__gte"] == "2022-01-01"
+        assert params["created__date__lte"] == "2022-12-31"
+        assert result["summary"]["filters"] == {"date_from": "2022-01-01", "date_to": "2022-12-31"}
+
+    async def test_old_and_new_name_agreeing_is_fine(self):
+        _, params = await _search_params(date_from="2022-01-01", created_after="2022-01-01")
+        assert params["created__date__gte"] == "2022-01-01"
+
+    async def test_old_and_new_name_disagreeing_is_an_error(self):
+        result, params = await _search_params(date_from="2022-01-01", created_after="2023-01-01")
+        assert "disagree" in result["error"]
+        assert params == {}, "nothing may be fetched on a contradictory window"
+
+    @pytest.mark.parametrize("kwargs", [
+        {"date_from": "2025"},
+        {"date_to": "31.12.2025"},
+        {"added_after": "2025-13-01"},
+        {"added_before": "2025-02-30"},
+        {"created_before": "gestern"},
+    ])
+    async def test_invalid_day_is_an_error_not_ignored(self, kwargs):
+        result, params = await _search_params(**kwargs)
+        assert "must be a date YYYY-MM-DD" in result["error"]
+        assert params == {}
+
+    @pytest.mark.parametrize("kwargs", [
+        {"date_from": "2025-12-31", "date_to": "2025-01-01"},
+        {"added_after": "2026-12-22", "added_before": "2026-12-01"},
+    ])
+    async def test_reversed_window_is_an_error(self, kwargs):
+        result, params = await _search_params(**kwargs)
+        assert "is after" in result["error"]
+        assert params == {}
+
+    async def test_no_window_sends_no_date_params(self):
+        _, params = await _search_params()
+        assert not any(k.startswith(("created__", "added__")) for k in params)
+
+    async def test_results_carry_the_upload_time_next_to_the_document_date(self):
+        mock_instance = _make_mock_client({
+            "count": 1, "next": None,
+            "results": [{"id": 1, "title": "Invoice", "created": "2025-03-04",
+                         "added": "2026-12-20T09:15:00+01:00", "correspondent": None,
+                         "document_type": None, "tags": [], "content": "x"}],
+        })
+        with patch("httpx.AsyncClient") as MockClient:
+            MockClient.return_value = mock_instance
+            result = await paperless.search_documents("Invoice")
+        assert result["results"][0]["created"] == "2025-03-04"
+        assert result["results"][0]["added"] == "2026-12-20T09:15:00+01:00"
+        for call in mock_instance.get.call_args_list:
+            fields = call.kwargs.get("params", {}).get("fields")
+            if fields:
+                assert "added" in fields.split(",")

@@ -75,12 +75,16 @@ A period the user names ("invoices from 2025") is the document date:
 `date_from`/`date_to`. `added_*` is for questions about when a document was
 uploaded. Bounds are inclusive and may be given alone. An invalid day, a
 reversed window or an alias that contradicts its new name is an error; the
-search is not run.
+search is not run. An empty string counts as not given. Needs Paperless-ngx
+2.17.1 or newer: older servers drop an unknown filter without an error
+(2.16.0 lacks `created__date__*`, 2.14 and older all four).
 
 **Response:** a `summary` (total, top correspondents/types, the filters
-applied) and `results`, each with `id`, `title`, `created` (document date),
-`added` (upload time), `correspondent`, `document_type`, `tags`,
-`page_count`, `snippet`, `storage_path`.
+applied; a window given through the deprecated aliases is echoed under
+`date_from`/`date_to`) and `results`, each with `id`, `title`, `created`
+(document date), `added` (upload time), `correspondent`, `document_type`,
+`tags`, `page_count`, `snippet`. `storage_path` is in the result but always
+null: the search does not request it.
 
 ## Tool: `modify_document_tags`
 

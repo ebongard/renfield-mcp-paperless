@@ -2015,16 +2015,38 @@ async def _index_list_page(client: httpx.AsyncClient, page: int, page_size: int)
     return resp.json()
 
 
+def _paperless_major(resp: httpx.Response) -> int | None:
+    """Major version from the ``X-Version`` header Paperless sends to signed-in
+    clients, None when it is absent or unreadable."""
+    try:
+        return int(str(resp.headers.get("X-Version")).split(".")[0])
+    except ValueError:
+        return None
+
+
 async def _index_contains(client: httpx.AsyncClient, doc_id: int) -> bool | None:
-    """Is ``doc_id`` in the search index? ``id`` is an indexed field of the Tantivy
-    schema, so ``query=id:<n>`` hits only if the document was indexed. ``None``
-    when Paperless rejects the query (HTTP 400) — the probe syntax is then not
-    supported and NOTHING may be concluded from it."""
-    resp = await client.get(
-        f"{PAPERLESS_API_URL}/api/documents/",
-        params={"query": f"id:{doc_id}", "page_size": 5, "fields": "id"},
-        headers=_headers(),
-    )
+    """Is ``doc_id`` in the search index? The probe depends on the Paperless version:
+
+    * up to 2.x ``query=id:<n>`` hits exactly the indexed document;
+    * from 3.0 on ``id`` is no public query field. Paperless does not reject the
+      query but runs it as plain text, which returns unrelated documents and makes
+      indexed ones look missing. There ``query=*`` matches the whole index and is
+      intersected with the database filter ``id__in``. (Not for 2.x: on its Whoosh
+      index ``*`` takes longer than the request timeout.)
+
+    ``None`` when Paperless rejects the query (HTTP 400) — the probe syntax is then
+    not supported and NOTHING may be concluded from it."""
+
+    async def _search(**params) -> httpx.Response:
+        return await client.get(
+            f"{PAPERLESS_API_URL}/api/documents/",
+            params={**params, "page_size": 5, "fields": "id"},
+            headers=_headers(),
+        )
+
+    resp = await _search(query=f"id:{doc_id}")
+    if (_paperless_major(resp) or 0) >= 3:
+        resp = await _search(query="*", id__in=str(doc_id))
     if resp.status_code == 400:
         return None
     resp.raise_for_status()
@@ -2174,7 +2196,7 @@ async def search_index_health(
     they still exist. Paperless's own status only says whether the index can be
     OPENED, so this measures completeness per document: it takes one page of
     document ids from the database (newest first, index-independent) and asks the
-    index for each id (``query=id:<n>``).
+    index for each id (see ``_index_contains``).
 
     Misses only count once the probe is PROVEN to work: a document on the same page
     was found, OR a positive control (a recent document from page 1) was found in

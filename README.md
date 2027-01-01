@@ -126,7 +126,8 @@ uses.
 | `allow_workflows` | bool | false   | Heal even while "Document Updated" workflows are active |
 
 How it decides: the page of ids comes from the database (no `query`, index-independent);
-each id is probed with `query=id:<n>`. Misses only count once the probe is **proven** to
+each id is probed with `query=id:<n>`, or from Paperless 3.0 on with
+`query=*&id__in=<n>`, because 3.x searches `id:<n>` as plain text. Misses only count once the probe is **proven** to
 work on this Paperless: a document on the same page was found, a **positive control** (a
 recent document from page 1) was found in this call, or the caller passed
 `probe_proven`. The control is what catches an index that lost its *old* documents,
